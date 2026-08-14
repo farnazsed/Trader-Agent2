@@ -1,0 +1,364 @@
+//@version=5
+strategy(
+     title="NNFX BTCUSDT 1H Baseline Confirmation Strategy",
+     shorttitle="NNFX BTC 1H Strategy",
+     overlay=true,
+     pyramiding=0,
+     initial_capital=10000,
+     currency=currency.USD,
+     default_qty_type=strategy.fixed,
+     default_qty_value=0,
+     commission_type=strategy.commission.percent,
+     commission_value=0.05,
+     slippage=2,
+     calc_on_order_fills=true,
+     calc_on_every_tick=false,
+     process_orders_on_close=true,
+     max_labels_count=500,
+     max_lines_count=500)
+
+// NNFX BTCUSDT 1H Strategy
+// Rules implemented:
+// 1. Baseline: selectable ALMA/HMA/EMA/SMA/RMA/WMA/VWMA trend filter.
+// 2. Confirmation: SSL Channel direction must agree with baseline.
+// 3. Volume/volatility: selectable ATR expansion, CMF, or both.
+// 4. Entries occur only on confirmed bar close; no security() lookahead is used.
+// 5. Stop-loss is ATR based and is fixed at entry unless optional ATR trailing is enabled after a chosen R multiple.
+// 6. Exits are opposite baseline cross, SSL flip, optional fixed R target, optional ATR trailing, or stop.
+// 7. Position size = risk % of current strategy.equity / (stop distance * syminfo.pointvalue), capped by optional notional exposure.
+// Deliberate TradingView limitation: commission/slippage in strategy() must be set in the declaration/properties, so defaults are realistic but not input-driven.
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Input groups
+// ─────────────────────────────────────────────────────────────────────────────
+groupStrategy = "01 Strategy Settings"
+groupBase     = "02 Baseline"
+groupConfirm  = "03 Confirmation"
+groupVol      = "04 Volume / Volatility"
+groupExit     = "05 Exit & Trailing"
+groupRisk     = "06 Risk Filters"
+groupHTF      = "07 Higher Timeframe Filter"
+groupVisual   = "08 Visuals & Dashboard"
+groupAlerts   = "09 Alerts"
+
+riskPct          = input.float(1.0, "Risk per trade (% of equity)", minval=0.1, maxval=5.0, step=0.1, group=groupStrategy)
+atrLen           = input.int(14, "ATR length", minval=1, group=groupStrategy)
+atrMult          = input.float(1.8, "ATR stop multiplier", minval=0.1, step=0.1, group=groupStrategy)
+maxNotionalPct   = input.float(100.0, "Max notional exposure (% of equity)", minval=1.0, step=1.0, group=groupStrategy)
+allowLong        = input.bool(true, "Enable longs", group=groupStrategy)
+allowShort       = input.bool(true, "Enable shorts", group=groupStrategy)
+
+baselineType     = input.string("ALMA", "Baseline type", options=["ALMA", "HMA", "EMA", "SMA", "RMA", "WMA", "VWMA"], group=groupBase)
+baselineLen      = input.int(100, "Baseline length", minval=2, group=groupBase)
+almaOffset       = input.float(0.85, "ALMA offset", minval=0.0, maxval=1.0, step=0.05, group=groupBase)
+almaSigma        = input.float(6.0, "ALMA sigma", minval=0.1, step=0.1, group=groupBase)
+confirmOnCross   = input.bool(false, "Require fresh baseline cross", group=groupBase)
+
+sslLen           = input.int(20, "SSL Channel length", minval=2, group=groupConfirm)
+requireSslFlip   = input.bool(false, "Require fresh SSL flip", group=groupConfirm)
+
+volFilterMode    = input.string("ATR Expansion", "Filter mode", options=["Off", "ATR Expansion", "CMF", "ATR + CMF"], group=groupVol)
+atrExpansionLen  = input.int(50, "ATR expansion average length", minval=2, group=groupVol)
+atrExpansionMult = input.float(1.0, "ATR expansion multiplier", minval=0.1, step=0.05, group=groupVol)
+cmfLen           = input.int(20, "CMF length", minval=2, group=groupVol)
+cmfThreshold     = input.float(0.0, "CMF threshold", step=0.01, group=groupVol)
+
+exitOnBaseline   = input.bool(true, "Exit on opposite baseline cross", group=groupExit)
+exitOnConfirm    = input.bool(true, "Exit on SSL confirmation flip", group=groupExit)
+useTakeProfit    = input.bool(true, "Use fixed R take-profit", group=groupExit)
+takeProfitR      = input.float(2.0, "Take-profit R multiple", minval=0.1, step=0.1, group=groupExit)
+useAtrTrail      = input.bool(true, "Use ATR trailing stop after trigger", group=groupExit)
+trailStartR      = input.float(1.0, "Start trailing after R", minval=0.1, step=0.1, group=groupExit)
+trailAtrMult     = input.float(1.5, "Trailing ATR multiplier", minval=0.1, step=0.1, group=groupExit)
+
+useSessionFilter = input.bool(false, "Use session filter", group=groupRisk)
+sessionInput     = input.session("0000-2359", "Allowed session", group=groupRisk)
+maxTradesPerDay  = input.int(6, "Max trades per day", minval=1, group=groupRisk)
+maxConsecLosses  = input.int(3, "Pause after consecutive losses", minval=1, group=groupRisk)
+useDailyLoss     = input.bool(true, "Use max daily loss", group=groupRisk)
+maxDailyLossPct  = input.float(3.0, "Max daily loss (% equity)", minval=0.1, step=0.1, group=groupRisk)
+useWeeklyLoss    = input.bool(true, "Use max weekly loss", group=groupRisk)
+maxWeeklyLossPct = input.float(6.0, "Max weekly loss (% equity)", minval=0.1, step=0.1, group=groupRisk)
+
+useHtfBias       = input.bool(false, "Use HTF bias filter", group=groupHTF)
+htfTimeframe     = input.timeframe("240", "HTF timeframe", group=groupHTF)
+htfMaLen         = input.int(100, "HTF MA length", minval=2, group=groupHTF)
+
+showBaseline     = input.bool(true, "Show baseline", group=groupVisual)
+showSsl          = input.bool(false, "Show SSL channel", group=groupVisual)
+showStops        = input.bool(true, "Show stops / targets", group=groupVisual)
+showSignals      = input.bool(true, "Show entry / exit markers", group=groupVisual)
+showDashboard    = input.bool(true, "Show dashboard", group=groupVisual)
+
+useAlertCalls    = input.bool(true, "Enable dynamic alert() calls", group=groupAlerts)
+alertEntries     = input.bool(true, "Entry alerts", group=groupAlerts)
+alertExits       = input.bool(true, "Exit alerts", group=groupAlerts)
+alertStopsTps    = input.bool(true, "Stop / take-profit alerts", group=groupAlerts)
+alertPauses      = input.bool(true, "Pause / resume alerts", group=groupAlerts)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Helper functions
+// ─────────────────────────────────────────────────────────────────────────────
+f_ma(float source, int length, string maType) =>
+    switch maType
+        "ALMA" => ta.alma(source, length, almaOffset, almaSigma)
+        "HMA"  => ta.hma(source, length)
+        "EMA"  => ta.ema(source, length)
+        "SMA"  => ta.sma(source, length)
+        "RMA"  => ta.rma(source, length)
+        "WMA"  => ta.wma(source, length)
+        "VWMA" => ta.vwma(source, length)
+        => ta.alma(source, length, almaOffset, almaSigma)
+
+f_boolText(bool value) => value ? "Yes" : "No"
+f_pct(float value) => str.tostring(value, "#.##") + "%"
+f_money(float value) => "$" + str.tostring(value, "#,###.##")
+f_side() => strategy.position_size > 0 ? "Long" : strategy.position_size < 0 ? "Short" : "Flat"
+f_colorBySign(float value) => value > 0 ? color.new(color.lime, 0) : value < 0 ? color.new(color.red, 0) : color.new(color.gray, 0)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Core calculations
+// ─────────────────────────────────────────────────────────────────────────────
+atr = ta.atr(atrLen)
+baseline = f_ma(close, baselineLen, baselineType)
+longBaseline = close > baseline
+shortBaseline = close < baseline
+longBaselineCross = ta.crossover(close, baseline)
+shortBaselineCross = ta.crossunder(close, baseline)
+
+sslHigh = ta.sma(high, sslLen)
+sslLow = ta.sma(low, sslLen)
+var int sslState = 0
+sslState := close > sslHigh ? 1 : close < sslLow ? -1 : nz(sslState[1], 0)
+sslUpper = sslState < 0 ? sslLow : sslHigh
+sslLower = sslState < 0 ? sslHigh : sslLow
+sslLong = sslState == 1
+sslShort = sslState == -1
+sslBullFlip = sslState == 1 and sslState[1] != 1
+sslBearFlip = sslState == -1 and sslState[1] != -1
+
+atrExpansion = atr > ta.sma(atr, atrExpansionLen) * atrExpansionMult
+moneyFlowMultiplier = high == low ? 0.0 : ((close - low) - (high - close)) / (high - low)
+moneyFlowVolume = moneyFlowMultiplier * volume
+cmfDenominator = ta.sum(volume, cmfLen)
+cmf = cmfDenominator == 0.0 ? 0.0 : ta.sum(moneyFlowVolume, cmfLen) / cmfDenominator
+cmfLong = cmf > cmfThreshold
+cmfShort = cmf < -cmfThreshold
+
+volLong = switch volFilterMode
+    "Off" => true
+    "ATR Expansion" => atrExpansion
+    "CMF" => cmfLong
+    "ATR + CMF" => atrExpansion and cmfLong
+    => true
+
+volShort = switch volFilterMode
+    "Off" => true
+    "ATR Expansion" => atrExpansion
+    "CMF" => cmfShort
+    "ATR + CMF" => atrExpansion and cmfShort
+    => true
+
+htfClose = request.security(syminfo.tickerid, htfTimeframe, close, gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)
+htfMa = request.security(syminfo.tickerid, htfTimeframe, ta.ema(close, htfMaLen), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)
+htfLongOk = not useHtfBias or htfClose > htfMa
+htfShortOk = not useHtfBias or htfClose < htfMa
+
+inSession = not useSessionFilter or not na(time(timeframe.period, sessionInput))
+newDay = ta.change(time("D"))
+newWeek = ta.change(time("W"))
+
+var float dayStartEquity = na
+var float weekStartEquity = na
+var int tradesToday = 0
+var int consecutiveLosses = 0
+var int lastClosedTrades = 0
+var float peakEquity = na
+var string pauseReason = ""
+var bool pausedPrevious = false
+
+if barstate.isfirst
+    dayStartEquity := strategy.equity
+    weekStartEquity := strategy.equity
+    peakEquity := strategy.equity
+
+if newDay
+    dayStartEquity := strategy.equity
+    tradesToday := 0
+
+if newWeek
+    weekStartEquity := strategy.equity
+
+if strategy.closedtrades > lastClosedTrades
+    lastTradeProfit = strategy.closedtrades.profit(strategy.closedtrades - 1)
+    consecutiveLosses := lastTradeProfit < 0 ? consecutiveLosses + 1 : 0
+    lastClosedTrades := strategy.closedtrades
+
+peakEquity := math.max(nz(peakEquity, strategy.equity), strategy.equity)
+drawdownPct = peakEquity == 0.0 ? 0.0 : (strategy.equity - peakEquity) / peakEquity * 100.0
+dailyPnl = strategy.equity - dayStartEquity
+dailyPnlPct = dayStartEquity == 0.0 ? 0.0 : dailyPnl / dayStartEquity * 100.0
+weeklyPnl = strategy.equity - weekStartEquity
+weeklyPnlPct = weekStartEquity == 0.0 ? 0.0 : weeklyPnl / weekStartEquity * 100.0
+
+hitDailyLoss = useDailyLoss and dailyPnlPct <= -maxDailyLossPct
+hitWeeklyLoss = useWeeklyLoss and weeklyPnlPct <= -maxWeeklyLossPct
+hitConsecLoss = consecutiveLosses >= maxConsecLosses
+hitTradesDay = tradesToday >= maxTradesPerDay
+
+pauseReason := hitDailyLoss ? "Daily loss limit" : hitWeeklyLoss ? "Weekly loss limit" : hitConsecLoss ? "Max consecutive losses" : hitTradesDay ? "Max trades/day" : not inSession ? "Outside session" : ""
+tradingPaused = pauseReason != ""
+resumed = pausedPrevious and not tradingPaused
+pausedNow = not pausedPrevious and tradingPaused
+pausedPrevious := tradingPaused
+
+riskAmount = strategy.equity * riskPct / 100.0
+stopDistance = atr * atrMult
+stopDistancePct = close == 0.0 ? 0.0 : stopDistance / close * 100.0
+rawQty = stopDistance <= syminfo.mintick ? 0.0 : riskAmount / (stopDistance * syminfo.pointvalue)
+maxNotional = strategy.equity * maxNotionalPct / 100.0
+maxQtyByNotional = close <= 0.0 ? 0.0 : maxNotional / close
+tradeQty = math.max(0.0, math.min(rawQty, maxQtyByNotional))
+
+baselineEntryLongOk = confirmOnCross ? longBaselineCross : longBaseline
+baselineEntryShortOk = confirmOnCross ? shortBaselineCross : shortBaseline
+confirmEntryLongOk = requireSslFlip ? sslBullFlip : sslLong
+confirmEntryShortOk = requireSslFlip ? sslBearFlip : sslShort
+
+longSetup = allowLong and barstate.isconfirmed and strategy.position_size == 0 and not tradingPaused and baselineEntryLongOk and confirmEntryLongOk and volLong and htfLongOk and tradeQty > 0
+shortSetup = allowShort and barstate.isconfirmed and strategy.position_size == 0 and not tradingPaused and baselineEntryShortOk and confirmEntryShortOk and volShort and htfShortOk and tradeQty > 0
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Orders, fixed initial stops, optional R target, optional ATR trail
+// ─────────────────────────────────────────────────────────────────────────────
+var float longStop = na
+var float shortStop = na
+var float longTarget = na
+var float shortTarget = na
+var float longInitialRisk = na
+var float shortInitialRisk = na
+var bool longStopTouched = false
+var bool shortStopTouched = false
+var bool longTargetTouched = false
+var bool shortTargetTouched = false
+
+if longSetup
+    longStop := close - stopDistance
+    longInitialRisk := close - longStop
+    longTarget := useTakeProfit ? close + longInitialRisk * takeProfitR : na
+    strategy.entry("Long", strategy.long, qty=tradeQty, comment="NNFX Long")
+    tradesToday += 1
+
+if shortSetup
+    shortStop := close + stopDistance
+    shortInitialRisk := shortStop - close
+    shortTarget := useTakeProfit ? close - shortInitialRisk * takeProfitR : na
+    strategy.entry("Short", strategy.short, qty=tradeQty, comment="NNFX Short")
+    tradesToday += 1
+
+if strategy.position_size > 0
+    entryPrice = strategy.position_avg_price
+    rNow = longInitialRisk == 0.0 or na(longInitialRisk) ? 0.0 : (close - entryPrice) / longInitialRisk
+    if useAtrTrail and rNow >= trailStartR
+        longStop := math.max(longStop, close - atr * trailAtrMult)
+    strategy.exit("Long SL/TP", "Long", stop=longStop, limit=longTarget, comment="Long Risk Exit")
+else if strategy.position_size[1] > 0
+    longStop := na
+    longTarget := na
+    longInitialRisk := na
+
+if strategy.position_size < 0
+    entryPrice = strategy.position_avg_price
+    rNow = shortInitialRisk == 0.0 or na(shortInitialRisk) ? 0.0 : (entryPrice - close) / shortInitialRisk
+    if useAtrTrail and rNow >= trailStartR
+        shortStop := math.min(shortStop, close + atr * trailAtrMult)
+    strategy.exit("Short SL/TP", "Short", stop=shortStop, limit=shortTarget, comment="Short Risk Exit")
+else if strategy.position_size[1] < 0
+    shortStop := na
+    shortTarget := na
+    shortInitialRisk := na
+
+longExitSignal = strategy.position_size > 0 and ((exitOnBaseline and shortBaselineCross) or (exitOnConfirm and sslBearFlip))
+shortExitSignal = strategy.position_size < 0 and ((exitOnBaseline and longBaselineCross) or (exitOnConfirm and sslBullFlip))
+
+if barstate.isconfirmed and longExitSignal
+    strategy.close("Long", comment="Long NNFX Exit")
+
+if barstate.isconfirmed and shortExitSignal
+    strategy.close("Short", comment="Short NNFX Exit")
+
+longStopTouched := strategy.position_size[1] > 0 and not na(longStop[1]) and low <= longStop[1]
+shortStopTouched := strategy.position_size[1] < 0 and not na(shortStop[1]) and high >= shortStop[1]
+longTargetTouched := strategy.position_size[1] > 0 and not na(longTarget[1]) and high >= longTarget[1]
+shortTargetTouched := strategy.position_size[1] < 0 and not na(shortTarget[1]) and low <= shortTarget[1]
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Alerts
+// ─────────────────────────────────────────────────────────────────────────────
+alertcondition(longSetup, "NNFX Long Entry", "NNFX long entry on {{ticker}} {{interval}} at {{close}}")
+alertcondition(shortSetup, "NNFX Short Entry", "NNFX short entry on {{ticker}} {{interval}} at {{close}}")
+alertcondition(longExitSignal, "NNFX Long Exit", "NNFX long exit on {{ticker}} {{interval}} at {{close}}")
+alertcondition(shortExitSignal, "NNFX Short Exit", "NNFX short exit on {{ticker}} {{interval}} at {{close}}")
+alertcondition(longStopTouched or shortStopTouched, "NNFX Stop-Loss Hit", "NNFX stop-loss touched on {{ticker}} {{interval}} at {{close}}")
+alertcondition(longTargetTouched or shortTargetTouched, "NNFX Take-Profit Hit", "NNFX take-profit touched on {{ticker}} {{interval}} at {{close}}")
+alertcondition(pausedNow, "NNFX Trading Paused", "NNFX trading paused on {{ticker}} {{interval}}")
+alertcondition(resumed, "NNFX Trading Resumed", "NNFX trading resumed on {{ticker}} {{interval}}")
+alertcondition(hitDailyLoss, "NNFX Daily Loss Limit", "NNFX daily loss limit reached on {{ticker}} {{interval}}")
+alertcondition(hitWeeklyLoss, "NNFX Weekly Loss Limit", "NNFX weekly loss limit reached on {{ticker}} {{interval}}")
+
+if useAlertCalls and alertEntries and longSetup
+    alert("NNFX LONG " + syminfo.ticker + " price=" + str.tostring(close) + " stop=" + str.tostring(longStop) + " qty=" + str.tostring(tradeQty) + " risk=" + f_money(riskAmount), alert.freq_once_per_bar_close)
+if useAlertCalls and alertEntries and shortSetup
+    alert("NNFX SHORT " + syminfo.ticker + " price=" + str.tostring(close) + " stop=" + str.tostring(shortStop) + " qty=" + str.tostring(tradeQty) + " risk=" + f_money(riskAmount), alert.freq_once_per_bar_close)
+if useAlertCalls and alertExits and longExitSignal
+    alert("NNFX LONG EXIT " + syminfo.ticker + " price=" + str.tostring(close), alert.freq_once_per_bar_close)
+if useAlertCalls and alertExits and shortExitSignal
+    alert("NNFX SHORT EXIT " + syminfo.ticker + " price=" + str.tostring(close), alert.freq_once_per_bar_close)
+if useAlertCalls and alertStopsTps and (longStopTouched or shortStopTouched)
+    alert("NNFX STOP TOUCHED " + syminfo.ticker + " price=" + str.tostring(close), alert.freq_once_per_bar)
+if useAlertCalls and alertStopsTps and (longTargetTouched or shortTargetTouched)
+    alert("NNFX TARGET TOUCHED " + syminfo.ticker + " price=" + str.tostring(close), alert.freq_once_per_bar)
+if useAlertCalls and alertPauses and pausedNow
+    alert("NNFX PAUSED " + syminfo.ticker + " reason=" + pauseReason, alert.freq_once_per_bar_close)
+if useAlertCalls and alertPauses and resumed
+    alert("NNFX RESUMED " + syminfo.ticker, alert.freq_once_per_bar_close)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Visuals
+// ─────────────────────────────────────────────────────────────────────────────
+plot(showBaseline ? baseline : na, "Baseline", color=longBaseline ? color.new(color.lime, 0) : color.new(color.red, 0), linewidth=2)
+plot(showSsl ? sslUpper : na, "SSL Upper", color=color.new(color.teal, 0))
+plot(showSsl ? sslLower : na, "SSL Lower", color=color.new(color.orange, 0))
+plot(showStops ? longStop : na, "Long Stop", color=color.new(color.red, 0), style=plot.style_linebr)
+plot(showStops ? shortStop : na, "Short Stop", color=color.new(color.red, 0), style=plot.style_linebr)
+plot(showStops ? longTarget : na, "Long Target", color=color.new(color.green, 0), style=plot.style_linebr)
+plot(showStops ? shortTarget : na, "Short Target", color=color.new(color.green, 0), style=plot.style_linebr)
+plotshape(showSignals and longSetup, "Long Entry", shape.triangleup, location.belowbar, color=color.new(color.lime, 0), size=size.small, text="L")
+plotshape(showSignals and shortSetup, "Short Entry", shape.triangledown, location.abovebar, color=color.new(color.red, 0), size=size.small, text="S")
+plotshape(showSignals and longExitSignal, "Long Exit", shape.xcross, location.abovebar, color=color.new(color.yellow, 0), size=size.tiny, text="XL")
+plotshape(showSignals and shortExitSignal, "Short Exit", shape.xcross, location.belowbar, color=color.new(color.yellow, 0), size=size.tiny, text="XS")
+
+var table dash = table.new(position.top_right, 2, 10, border_width=1)
+if showDashboard and barstate.islast
+    table.cell(dash, 0, 0, "ATR", bgcolor=color.new(color.gray, 80), text_color=color.white)
+    table.cell(dash, 1, 0, str.tostring(atr, "#.##"), text_color=color.white)
+    table.cell(dash, 0, 1, "Stop Dist", bgcolor=color.new(color.gray, 80), text_color=color.white)
+    table.cell(dash, 1, 1, str.tostring(stopDistance, "#.##") + " / " + f_pct(stopDistancePct), text_color=color.white)
+    table.cell(dash, 0, 2, "Side", bgcolor=color.new(color.gray, 80), text_color=color.white)
+    table.cell(dash, 1, 2, f_side(), text_color=strategy.position_size > 0 ? color.lime : strategy.position_size < 0 ? color.red : color.silver)
+    table.cell(dash, 0, 3, "Daily P/L", bgcolor=color.new(color.gray, 80), text_color=color.white)
+    table.cell(dash, 1, 3, f_money(dailyPnl) + " / " + f_pct(dailyPnlPct), text_color=f_colorBySign(dailyPnl))
+    table.cell(dash, 0, 4, "Weekly P/L", bgcolor=color.new(color.gray, 80), text_color=color.white)
+    table.cell(dash, 1, 4, f_money(weeklyPnl) + " / " + f_pct(weeklyPnlPct), text_color=f_colorBySign(weeklyPnl))
+    table.cell(dash, 0, 5, "Consec Losses", bgcolor=color.new(color.gray, 80), text_color=color.white)
+    table.cell(dash, 1, 5, str.tostring(consecutiveLosses), text_color=consecutiveLosses > 0 ? color.red : color.lime)
+    table.cell(dash, 0, 6, "Trades Today", bgcolor=color.new(color.gray, 80), text_color=color.white)
+    table.cell(dash, 1, 6, str.tostring(tradesToday) + " / " + str.tostring(maxTradesPerDay), text_color=hitTradesDay ? color.red : color.white)
+    table.cell(dash, 0, 7, "Drawdown", bgcolor=color.new(color.gray, 80), text_color=color.white)
+    table.cell(dash, 1, 7, f_pct(drawdownPct), text_color=drawdownPct < 0 ? color.red : color.lime)
+    table.cell(dash, 0, 8, "Paused", bgcolor=color.new(color.gray, 80), text_color=color.white)
+    table.cell(dash, 1, 8, tradingPaused ? "Yes" : "No", text_color=tradingPaused ? color.red : color.lime)
+    table.cell(dash, 0, 9, "Reason", bgcolor=color.new(color.gray, 80), text_color=color.white)
+    table.cell(dash, 1, 9, tradingPaused ? pauseReason : "None", text_color=tradingPaused ? color.red : color.lime)
+else if not showDashboard and barstate.islast
+    table.clear(dash, 0, 0, 1, 9)
